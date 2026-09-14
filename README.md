@@ -54,7 +54,10 @@ If the isolated build can't see your torch: `pip install causal-conv1d mamba-ssm
 
 ## Data
 
-Put BraTS cases under `data/BraTS2021/` (gitignored), one folder per case:
+Put the downloaded BraTS2021 `.tar` (e.g. from Kaggle's `dschettler8845/brats-2021-task1`)
+straight into `data/BraTS2021/` (gitignored) and just run training — `src/engine/train.py`
+auto-extracts and reorganizes it into per-case folders on first run (`src/data/prepare_brats.py`),
+so no manual unpacking step is needed. End state looks like:
 
 ```
 data/BraTS2021/
@@ -68,7 +71,8 @@ data/BraTS2021/
 │   └── ...
 ```
 
-The official BraTS2021 training archive already has this layout.
+(If you already have cases extracted in this layout from elsewhere, that's fine too — the
+auto-extract step only runs when no case folders exist yet.)
 
 ---
 

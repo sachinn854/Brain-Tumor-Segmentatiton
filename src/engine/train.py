@@ -64,12 +64,27 @@ from scipy.ndimage import distance_transform_edt, binary_erosion
 
 from src.models.wasmamba import WASMamba
 from src.data.brats_dataset import BratsDataset
+from src.data.prepare_brats import prepare_brats_data
 from src.utils.train_utils import set_seed, get_optimizer, get_scheduler, get_logger, log_config_info
 from src.configs.wasmamba_config import setting_config as config
 
 # Matches RAW_LABEL_TO_CLASS in src/data/brats_dataset.py (0=background is
 # never reported per-class below, only the 3 foreground classes are).
 CLASS_NAMES = ['background', 'non_enhancing_tumor_core', 'edema', 'enhancing_tumor']
+
+
+def _worker_init_fn(worker_id):
+    """
+    Without this, DataLoader worker processes (num_workers>0) inherit the
+    same numpy RNG state at fork time -- src/data/augmentation.py calls
+    np.random.* directly (not torch's RNG, which PyTorch does reseed per
+    worker automatically), so augmentation could end up meaningfully less
+    random across workers/epochs than intended. Reseeds each worker from
+    torch's own per-worker seed (which IS already unique), fixing this.
+    """
+    worker_seed = torch.initial_seed() % 2**32
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
 
 
 def _format_per_class(values):
@@ -286,10 +301,15 @@ def main():
 
     if not os.path.isdir(args.data_path):
         raise SystemExit(
-            f"data_path '{args.data_path}' not found. Put BraTS cases there as "
-            f"<data_path>/<case_id>/<case_id>_flair.nii.gz (+ _t1/_t1ce/_t2/_seg), "
-            f"or pass --data_path pointing at your data folder."
+            f"data_path '{args.data_path}' not found. Put BraTS cases (or the "
+            f"downloaded .tar archive) there, or pass --data_path pointing at your data folder."
         )
+
+    # If data_path has raw .tar archive(s) and no extracted cases yet,
+    # extract + reorganize automatically -- so "download the .tar into
+    # data/BraTS2021/, run this script" just works without a separate
+    # manual extraction step. No-op if cases are already extracted.
+    prepare_brats_data(args.data_path)
 
     splits_path = args.splits_path or os.path.join(args.checkpoint_dir, 'splits.json')
 
@@ -317,7 +337,8 @@ def main():
     crop_size = (cfg.input_size_h, cfg.input_size_w, cfg.input_size_c)
     val_dataset = BratsDataset(args.data_path, split='val', case_ids=splits['val'], crop_size=crop_size, augment=False)
     val_loader = DataLoader(val_dataset, batch_size=1, shuffle=False,
-                             num_workers=cfg.num_workers, pin_memory=True)
+                             num_workers=cfg.num_workers, pin_memory=True,
+                             worker_init_fn=_worker_init_fn)
 
     model = WASMamba(
         input_channels=cfg.model_config['input_channels'],
@@ -364,7 +385,8 @@ def main():
         epoch_train_ids = _epoch_train_subset(splits['train'], args.max_train_cases, epoch)
         train_dataset = BratsDataset(args.data_path, split='train', case_ids=epoch_train_ids, crop_size=crop_size)
         train_loader = DataLoader(train_dataset, batch_size=cfg.batch_size, shuffle=True,
-                                   num_workers=cfg.num_workers, pin_memory=True)
+                                   num_workers=cfg.num_workers, pin_memory=True,
+                                   worker_init_fn=_worker_init_fn)
 
         pbar = tqdm(enumerate(train_loader), total=len(train_loader),
                     desc=f"Epoch {epoch}/{cfg.epochs}", unit="step")
