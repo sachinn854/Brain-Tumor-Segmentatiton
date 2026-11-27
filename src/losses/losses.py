@@ -57,12 +57,13 @@ class nDiceLoss(nn.Module):
         self.n_classes = n_classes
 
     def _one_hot_encoder(self, input_tensor):
-        tensor_list = []
-        for i in range(self.n_classes):
-            temp_prob = input_tensor == i  # * torch.ones_like(input_tensor)
-            tensor_list.append(temp_prob.unsqueeze(1))
-        output_tensor = torch.cat(tensor_list, dim=1)
-        return output_tensor.float()
+        # Vectorized one-hot via F.one_hot — replaces the per-class Python loop
+        # + cat that allocated 4 boolean masks per call. Mathematically identical
+        # to the loop version: input (B, H, W, D) -> (B, n_classes, H, W, D).
+        # Uses the same device/dtype as the input; no extra copies.
+        return torch.nn.functional.one_hot(
+            input_tensor.long(), num_classes=self.n_classes
+        ).permute(0, 4, 1, 2, 3).float()
 
     def _dice_loss(self, score, target):
         target = target.float()
@@ -81,11 +82,9 @@ class nDiceLoss(nn.Module):
         if weight is None:
             weight = [1] * self.n_classes
         assert inputs.size() == target.size(), 'predict {} & target {} shape do not match'.format(inputs.size(), target.size())
-        class_wise_dice = []
         loss = 0.0
         for i in range(0, self.n_classes):
             dice = self._dice_loss(inputs[:, i], target[:, i])
-            class_wise_dice.append(1.0 - dice.item())
             loss += dice * weight[i]
         return loss / self.n_classes
 
@@ -146,6 +145,13 @@ class PaperDiceCeLoss(nn.Module):
         loss_ce = self.celoss(pred, target.long())
         loss_dice = self.diceloss(pred, target, softmax=True)
         return loss_ce + loss_dice
+
+    def forward_with_components(self, pred, target):
+        """Return (loss, ce, dice) in one pass — avoids recomputing CE/softmax
+        a second time for logging. Same math as forward(), just unpacked."""
+        loss_ce = self.celoss(pred, target.long())
+        loss_dice = self.diceloss(pred, target, softmax=True)
+        return loss_ce + loss_dice, loss_ce, loss_dice
 
 
 class GT_BceDiceLoss(nn.Module):

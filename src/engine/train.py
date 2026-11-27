@@ -46,11 +46,6 @@ Everything printed also goes to <checkpoint_dir>/log/train.info.log.
 
 import os
 
-# Reduce CUDA memory fragmentation -- must be set before torch is imported.
-# On a 16GB T4 the difference between fitting and an OOM can be just the
-# fragmented-but-unallocated slack this reclaims.
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-
 import json
 import random
 import argparse
@@ -58,12 +53,12 @@ import time
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, SubsetRandomSampler
 from tqdm import tqdm
 from scipy.ndimage import distance_transform_edt, binary_erosion
 
 from src.models.wasmamba import WASMamba
-from src.data.brats_dataset import BratsDataset
+from src.data.brats_dataset import BratsDataset, list_case_ids
 from src.data.prepare_brats import prepare_brats_data
 from src.utils.train_utils import set_seed, get_optimizer, get_scheduler, get_logger, log_config_info
 from src.configs.wasmamba_config import setting_config as config
@@ -170,10 +165,7 @@ def make_splits(data_path, train_split, val_split, seed, splits_path):
         with open(splits_path) as f:
             return json.load(f)
 
-    case_ids = sorted(
-        d for d in os.listdir(data_path)
-        if os.path.isdir(os.path.join(data_path, d))
-    )
+    case_ids = list_case_ids(data_path)
     rng = random.Random(seed)
     rng.shuffle(case_ids)
 
@@ -239,12 +231,10 @@ def validate(model, val_loader, criterion, num_classes, device, verbose=True):
             image = batch['image'].to(device)
             label = batch['label'].to(device)
             output = model(image)
-            loss = criterion(output, label)
+            loss, ce, dice_loss = criterion.forward_with_components(output, label)
             total_loss += loss.item()
-            # criterion (PaperDiceCeLoss) stores its two components as
-            # sub-modules -- reused here for the breakdown, not re-derived.
-            total_ce += criterion.celoss(output, label.long()).item()
-            total_dice_loss += criterion.diceloss(output, label, softmax=True).item()
+            total_ce += ce.item()
+            total_dice_loss += dice_loss.item()
 
             pred = torch.argmax(torch.softmax(output, dim=1), dim=1).cpu().numpy()
             gt = label.cpu().numpy()
@@ -336,9 +326,12 @@ def main():
 
     crop_size = (cfg.input_size_h, cfg.input_size_w, cfg.input_size_c)
     val_dataset = BratsDataset(args.data_path, split='val', case_ids=splits['val'], crop_size=crop_size, augment=False)
-    val_loader = DataLoader(val_dataset, batch_size=1, shuffle=False,
-                             num_workers=cfg.num_workers, pin_memory=True,
-                             worker_init_fn=_worker_init_fn)
+    _val_loader_kwargs = dict(
+        num_workers=cfg.num_workers, pin_memory=True, worker_init_fn=_worker_init_fn,
+    )
+    if cfg.num_workers and cfg.num_workers > 0:
+        _val_loader_kwargs.update(persistent_workers=True, prefetch_factor=2)
+    val_loader = DataLoader(val_dataset, batch_size=1, shuffle=False, **_val_loader_kwargs)
 
     model = WASMamba(
         input_channels=cfg.model_config['input_channels'],
@@ -372,74 +365,98 @@ def main():
     print(f"Class order for all per-class metrics below: {CLASS_NAMES[1:]}")
     logger.info(f"Class order for all per-class metrics below: {CLASS_NAMES[1:]}")
 
+    # Persistent train loader — created once outside the epoch loop so
+    # persistent_workers=True actually reuses workers across epochs.
+    # The dataset keeps the FULL training list fixed; the rotating subset
+    # (_epoch_train_subset) is applied via SubsetRandomSampler so worker
+    # copies do not go stale (mutating case_ids in the main process does
+    # not update already-forked workers with persistent_workers=True).
+    train_dataset = BratsDataset(args.data_path, split='train', case_ids=splits['train'], crop_size=crop_size)
+    case_to_idx = {cid: i for i, cid in enumerate(splits['train'])}
+    # Seed sampler with the first epoch's subset (or full set); it will be
+    # refreshed at the top of each epoch loop.
+    _initial_ids = _epoch_train_subset(splits['train'], args.max_train_cases, start_epoch)
+    _initial_indices = [case_to_idx[cid] for cid in _initial_ids]
+    train_sampler = SubsetRandomSampler(_initial_indices)
+    _train_loader_kwargs = dict(
+        num_workers=cfg.num_workers, pin_memory=True, worker_init_fn=_worker_init_fn,
+    )
+    if cfg.num_workers and cfg.num_workers > 0:
+        _train_loader_kwargs.update(persistent_workers=True, prefetch_factor=2)
+    train_loader = DataLoader(
+        train_dataset, batch_size=cfg.batch_size, sampler=train_sampler, **_train_loader_kwargs
+    )
+
     for epoch in range(start_epoch, cfg.epochs + 1):
         epoch_start = time.time()
         model.train()
         epoch_loss, epoch_ce, epoch_dice_loss = 0.0, 0.0, 0.0
         train_dice_per_class = [[] for _ in range(1, cfg.num_classes)]
 
-        # Rebuilt every epoch: with --max_train_cases this rotates to a
-        # different chunk of the full train list each time (see
-        # _epoch_train_subset); without it, this is just the full list
-        # again each epoch, at the DataLoader-construction cost of doing so.
+        # Refresh sampler indices for this epoch's rotating window.
+        # The dataset stays fixed; only the sampler changes, so persistent
+        # workers remain valid.
         epoch_train_ids = _epoch_train_subset(splits['train'], args.max_train_cases, epoch)
-        train_dataset = BratsDataset(args.data_path, split='train', case_ids=epoch_train_ids, crop_size=crop_size)
-        train_loader = DataLoader(train_dataset, batch_size=cfg.batch_size, shuffle=True,
-                                   num_workers=cfg.num_workers, pin_memory=True,
-                                   worker_init_fn=_worker_init_fn)
+        train_sampler.indices = [case_to_idx[cid] for cid in epoch_train_ids]
 
         pbar = tqdm(enumerate(train_loader), total=len(train_loader),
                     desc=f"Epoch {epoch}/{cfg.epochs}", unit="step")
+        # Tensor accumulators: avoid per-step .item() sync; single sync at epoch end.
+        epoch_loss_t = torch.tensor(0.0, device=device)
+        epoch_ce_t = torch.tensor(0.0, device=device)
+        epoch_dice_t = torch.tensor(0.0, device=device)
+        last_batch_dice = [0.0] * (cfg.num_classes - 1)
+        last_loss_v = last_ce_v = last_dice_v = 0.0
         for step, batch in pbar:
-            image = batch['image'].to(device)
-            label = batch['label'].to(device)
+            image = batch['image'].to(device, non_blocking=True)
+            label = batch['label'].to(device, non_blocking=True)
 
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
             output = model(image)
-            loss = criterion(output, label)
+            loss, ce_val_t, dice_val_t = criterion.forward_with_components(output, label)
+
             loss.backward()
             optimizer.step()
 
-            # Component breakdown for logging only -- criterion's own
-            # forward already computed the combined loss used for backward;
-            # this re-runs its two sub-losses to report them separately.
-            with torch.no_grad():
-                ce_val = criterion.celoss(output, label.long()).item()
-                dice_val = criterion.diceloss(output, label, softmax=True).item()
+            # Accumulate without syncing — stays on device until epoch end.
+            epoch_loss_t += loss.detach()
+            epoch_ce_t += ce_val_t.detach()
+            epoch_dice_t += dice_val_t.detach()
 
-            epoch_loss += loss.item()
-            epoch_ce += ce_val
-            epoch_dice_loss += dice_val
+            # Throttle train-Dice and logging to print_interval to remove
+            # per-step .cpu().numpy() + .item() sync (C-3/C-4 fix).
+            do_log = (step % cfg.print_interval == 0) or (step == len(train_loader) - 1)
 
-            # Live per-class train Dice on this batch (cheap, same output
-            # tensor already computed above -- not a full separate pass).
-            with torch.no_grad():
-                pred = torch.argmax(torch.softmax(output, dim=1), dim=1).cpu().numpy()
-                gt = label.cpu().numpy()
-                batch_dice = []
-                for c in range(1, cfg.num_classes):
-                    d = _dice_score(pred == c, gt == c)
-                    train_dice_per_class[c - 1].append(d)
-                    batch_dice.append(d)
-
-            pbar.set_postfix({
-                'loss': f'{loss.item():.4f}',
-                'ce': f'{ce_val:.4f}',
-                'dice_loss': f'{dice_val:.4f}',
-                'dice': f'{float(np.mean(batch_dice)):.4f}',  # actual Dice SCORE, not dice_loss (1-Dice)
-            })
-
-            if step % cfg.print_interval == 0:
+            if do_log:
+                # Single sync point per print_interval (not every step).
+                last_loss_v = loss.detach().item()
+                last_ce_v = ce_val_t.detach().item()
+                last_dice_v = dice_val_t.detach().item()
+                with torch.no_grad():
+                    pred = torch.argmax(torch.softmax(output, dim=1), dim=1).cpu().numpy()
+                    gt = label.cpu().numpy()
+                    batch_dice = []
+                    for c in range(1, cfg.num_classes):
+                        d = _dice_score(pred == c, gt == c)
+                        train_dice_per_class[c - 1].append(d)
+                        batch_dice.append(d)
+                    last_batch_dice = batch_dice
+                pbar.set_postfix({
+                    'loss': f'{last_loss_v:.4f}',
+                    'ce': f'{last_ce_v:.4f}',
+                    'dice_loss': f'{last_dice_v:.4f}',
+                    'dice': f'{float(np.mean(last_batch_dice)):.4f}',
+                })
                 msg = (f"Epoch {epoch}/{cfg.epochs} Step {step}/{len(train_loader)} "
-                       f"loss {loss.item():.4f} (ce {ce_val:.4f} + dice_loss {dice_val:.4f}) "
-                       f"| train_dice this batch -- {_format_per_class(batch_dice)}")
-                logger.info(msg)  # goes to the log file; tqdm's bar already shows this on screen
+                       f"loss {last_loss_v:.4f} (ce {last_ce_v:.4f} + dice_loss {last_dice_v:.4f}) "
+                       f"| train_dice this batch -- {_format_per_class(last_batch_dice)}")
+                logger.info(msg)
 
         scheduler.step()
         n_steps = max(len(train_loader), 1)
-        mean_train_loss = epoch_loss / n_steps
-        mean_train_ce = epoch_ce / n_steps
-        mean_train_dice_loss = epoch_dice_loss / n_steps
+        mean_train_loss = (epoch_loss_t / n_steps).item()
+        mean_train_ce = (epoch_ce_t / n_steps).item()
+        mean_train_dice_loss = (epoch_dice_t / n_steps).item()
         mean_train_dice_per_class = [float(np.mean(d)) if d else 0.0 for d in train_dice_per_class]
 
         # Save every epoch, not just periodically -- Colab/Kaggle can

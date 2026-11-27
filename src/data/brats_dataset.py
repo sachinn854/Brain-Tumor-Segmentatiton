@@ -33,6 +33,7 @@ Needs: pip install nibabel
 """
 
 import os
+import re
 import glob
 
 import numpy as np
@@ -42,12 +43,41 @@ from torch.utils.data import Dataset
 
 from src.data.augmentation import BraTSAugmentor
 
-MODALITY_SUFFIXES = ['_flair.nii.gz', '_t1.nii.gz', '_t1ce.nii.gz', '_t2.nii.gz']
-SEG_SUFFIX = '_seg.nii.gz'
+MODALITY_SUFFIXES = ['_flair', '_t1', '_t1ce', '_t2']
+SEG_SUFFIX = '_seg'
+CASE_ID_RE = re.compile(r'^BraTS\d{4}_\d+$')
 
 # raw BraTS label -> contiguous class index (paper's 3 targets + background)
 # 0 background, 1 non-enhancing tumor core, 2 edema, 4 enhancing tumor
 RAW_LABEL_TO_CLASS = {0: 0, 1: 1, 2: 2, 4: 3}
+
+
+def list_case_ids(base_dir):
+    candidates = sorted(
+        d for d in os.listdir(base_dir)
+        if os.path.isdir(os.path.join(base_dir, d))
+    )
+    matched = [d for d in candidates if CASE_ID_RE.match(d)]
+    return matched or candidates
+
+
+def _find_volume(case_dir, suffix):
+    case_id = os.path.basename(os.path.normpath(case_dir))
+    candidates = []
+    for ext in ('.nii.gz', '.nii'):
+        candidates.extend(
+            glob.glob(os.path.join(case_dir, '**', f'*{suffix}*{ext}'), recursive=True)
+        )
+    candidates = sorted(c for c in candidates if os.path.isfile(c))
+    if not candidates:
+        raise FileNotFoundError(
+            f"Missing volume {suffix} for case {case_id} in {case_dir}"
+        )
+    exact = [
+        c for c in candidates
+        if os.path.basename(c) in (f'{case_id}{suffix}.nii.gz', f'{case_id}{suffix}.nii')
+    ]
+    return (exact or candidates)[0]
 
 
 def _zscore_normalize(volume: np.ndarray) -> np.ndarray:
@@ -65,6 +95,8 @@ def _zscore_normalize(volume: np.ndarray) -> np.ndarray:
 
 
 def _remap_labels(seg: np.ndarray) -> np.ndarray:
+    if 4 not in np.unique(seg):
+        return seg.astype(np.int64)
     out = np.zeros_like(seg, dtype=np.int64)
     for raw, cls in RAW_LABEL_TO_CLASS.items():
         out[seg == raw] = cls
@@ -144,10 +176,7 @@ class BratsDataset(Dataset):
         if case_ids is not None:
             self.case_ids = list(case_ids)
         else:
-            self.case_ids = sorted(
-                d for d in os.listdir(base_dir)
-                if os.path.isdir(os.path.join(base_dir, d))
-            )
+            self.case_ids = list_case_ids(base_dir)
 
     def __len__(self):
         return len(self.case_ids)
@@ -156,17 +185,11 @@ class BratsDataset(Dataset):
         case_dir = os.path.join(self.base_dir, case_id)
         modality_volumes = []
         for suffix in MODALITY_SUFFIXES:
-            matches = glob.glob(os.path.join(case_dir, f'*{suffix}'))
-            if not matches:
-                raise FileNotFoundError(f"Missing modality {suffix} for case {case_id} in {case_dir}")
-            vol = nib.load(matches[0]).get_fdata().astype(np.float32)
+            vol = nib.load(_find_volume(case_dir, suffix)).get_fdata().astype(np.float32)
             modality_volumes.append(_zscore_normalize(vol))
         image = np.stack(modality_volumes, axis=0)  # (4, H, W, D)
 
-        seg_matches = glob.glob(os.path.join(case_dir, f'*{SEG_SUFFIX}'))
-        if not seg_matches:
-            raise FileNotFoundError(f"Missing segmentation mask for case {case_id} in {case_dir}")
-        label = nib.load(seg_matches[0]).get_fdata().astype(np.int64)
+        label = nib.load(_find_volume(case_dir, SEG_SUFFIX)).get_fdata().astype(np.int64)
         label = _remap_labels(label)
 
         return image, label

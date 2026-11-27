@@ -106,13 +106,12 @@ class setting_config:
     # 0 (repo's original default) means single-threaded data loading --
     # the CPU-bound augmentation pipeline (scipy rotate/zoom/gaussian_filter,
     # see src/data/augmentation.py) then runs serially before every GPU
-    # step instead of overlapping with it. Measured ~12s/step on Kaggle
-    # with num_workers=0; raising this lets the DataLoader prefetch the
-    # next batch(es) on CPU while the GPU is busy with the current one.
-    # 2-4 is a reasonable default for a typical 4-core Kaggle/Colab CPU
-    # allocation (leave at least one core free); tune based on what
-    # nvidia-smi/CPU usage actually looks like once running.
-    num_workers = 4
+    # step instead of overlapping with it. Potential bottleneck (not
+    # confirmed by profiling): 8 workers (was 4) to reduce the risk of
+    # starving the GPU; combined with persistent_workers/prefetch/
+    # non_blocking in train.py. Tune per-machine based on profiling if
+    # CPU util is still low.
+    num_workers = 8
     seed = 42
     world_size = None
     rank = None

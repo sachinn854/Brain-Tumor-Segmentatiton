@@ -398,9 +398,20 @@ class WSSM(nn.Module):
         B, C, D, H, W = x.shape
         n = 8
         window = int(W / 8)
-        self.patchconv = torch.nn.Unfold(kernel_size=(1, window), stride=(1, window)).to(x.device)
-        self.unpatchconv = torch.nn.Fold(output_size=(1, D * H * W), kernel_size=(1, window), stride=(1, window)).to(x.device)
         L = D * H * W
+        # C-1 fix: cache Unfold/Fold instead of allocating + .to(device) every
+        # forward. Previously rebuilt on every micro-batch (×8 blocks ×2 with
+        # checkpointing). Now keyed by (window, L, device); mathematically
+        # identical, no parameters — checkpoint-compatible.
+        _cache_key = (window, L, str(x.device))
+        if not hasattr(self, "_unfold_cache"):
+            self._unfold_cache = {}
+        if _cache_key not in self._unfold_cache:
+            self._unfold_cache[_cache_key] = (
+                torch.nn.Unfold(kernel_size=(1, window), stride=(1, window)).to(x.device),
+                torch.nn.Fold(output_size=(1, L), kernel_size=(1, window), stride=(1, window)).to(x.device),
+            )
+        self.patchconv, self.unpatchconv = self._unfold_cache[_cache_key]
         K = 4
         # FIXED 2026-09-08: the original code reshaped to a HARDCODED
         # `n*n*n` (=512) window count here, but the actual number of windows
@@ -472,10 +483,25 @@ class WSSM(nn.Module):
         x, z = xz.chunk(2, dim=-1)
         x = x.permute(0, 4, 1, 2, 3).contiguous()
 
-        freq = torch.fft.fftn(x, dim=(2, 3, 4)).to(torch.float32)
-        freq = self.finconv(freq)
-        freq = torch.fft.ifftn(freq, dim=(2, 3, 4)).to(torch.float32)
-        ffreq = torch.concat([x, freq], dim=1)
+        # Perform FFT and frequency-domain convolution in FP32.
+        with torch.amp.autocast(device_type="cuda", enabled=False):
+            freq = torch.fft.fftn(
+                x.float(), dim=(2, 3, 4)
+            )
+            # Apply the same real-valued convolution to real and imaginary parts.
+            freq_real = self.finconv(freq.real)
+            freq_imag = self.finconv(freq.imag)
+            if self.finconv.bias is not None:
+                freq_imag = freq_imag - self.finconv.bias.view(
+                    1, -1, 1, 1, 1
+                )
+            freq = torch.complex(freq_real, freq_imag)
+            # Convert back to real spatial-domain features.
+            freq = torch.fft.ifftn(
+                freq, dim=(2, 3, 4)
+            ).real
+        freq = freq.to(dtype=x.dtype)
+        ffreq = torch.cat([x, freq], dim=1)
         f = self.fftconv(ffreq)
         out1 = f
 
