@@ -232,6 +232,15 @@ class WSSM(nn.Module):
             nn.BatchNorm3d(self.d_inner),
             nn.SiLU(inplace=True),
         )
+        # Contribution: SpectralSE — per-channel re-weighting of the fused
+        # FFT + windowed-Mamba features before the z gate.
+        self.spectral_se = nn.Sequential(
+            nn.AdaptiveAvgPool3d(1),
+            nn.Conv3d(self.d_inner, self.d_inner // 4, 1),
+            nn.ReLU(inplace=True),
+            nn.Conv3d(self.d_inner // 4, self.d_inner, 1),
+            nn.Sigmoid(),
+        )
         self.in_proj = nn.Linear(self.d_model, self.d_inner * 2, bias=bias)
         self.conv3d = nn.Conv3d(
             in_channels=self.d_inner,
@@ -527,6 +536,7 @@ class WSSM(nn.Module):
         out2 = y1 + y2 + y3 + y4
 
         y = self.catconv(out2)
+        y = y * self.spectral_se(y)
         z = self.resproj(z).permute(0, 4, 1, 2, 3)
         y = (y * F.silu(z)).permute(0, 2, 3, 4, 1)
 

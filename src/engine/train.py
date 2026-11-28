@@ -353,7 +353,17 @@ def main():
 
     if os.path.exists(latest_ckpt_path):
         checkpoint = torch.load(latest_ckpt_path, map_location=device)
-        model.load_state_dict(checkpoint['model_state_dict'])
+        load_result = model.load_state_dict(checkpoint['model_state_dict'], strict=False)
+        if load_result.missing_keys:
+            msg = (f"Note: checkpoint loaded with strict=False — {len(load_result.missing_keys)} "
+                   f"new keys initialized fresh (e.g. SpectralSE added to the architecture): "
+                   f"{load_result.missing_keys[:8]}")
+            print(msg)
+            logger.info(msg)
+        if load_result.unexpected_keys:
+            msg = f"Warning: unexpected keys in checkpoint: {load_result.unexpected_keys[:8]}"
+            print(msg)
+            logger.info(msg)
         optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
         start_epoch = checkpoint['epoch'] + 1
