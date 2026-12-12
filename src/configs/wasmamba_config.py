@@ -29,7 +29,7 @@ force-fitted in. Trained single-output, matching what the code actually is.
 
 from datetime import datetime
 
-from src.losses.losses import PaperDiceCeLoss
+from src.losses.losses import PaperDiceCEBoundaryLoss
 from src.data.brats_dataset import BratsDataset
 
 
@@ -97,7 +97,7 @@ class setting_config:
     # (paper, Eq. 13 / Section III-E) Dice + cross-entropy — NOT the repo's
     # own CeDiceLoss (that one's CE term is dead/commented-out code, see
     # src/losses/losses.py for the mismatch note).
-    criterion = PaperDiceCeLoss(num_classes)
+    criterion = PaperDiceCEBoundaryLoss(num_classes, boundary_weight=0.1)
 
     z_spacing = 1
 

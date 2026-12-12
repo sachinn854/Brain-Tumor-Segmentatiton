@@ -207,6 +207,79 @@ def _epoch_train_subset(full_train_ids, max_train_cases, epoch):
     return full_train_ids[start:] + full_train_ids[:end - n]
 
 
+HISTORY_KEYS = [
+    'epoch', 'train_loss', 'train_ce', 'train_dice_loss', 'train_boundary',
+    'train_mean_dice', 'val_loss', 'val_ce', 'val_dice_loss', 'val_boundary',
+    'val_mean_dice', 'val_dice_per_class', 'val_hd95_per_class', 'epoch_time',
+]
+
+
+def _empty_history():
+    return {k: [] for k in HISTORY_KEYS}
+
+
+def _save_run_records(history, checkpoint_dir):
+    """Persist per-run records + plots next to the checkpoints for download."""
+    os.makedirs(checkpoint_dir, exist_ok=True)
+    with open(os.path.join(checkpoint_dir, 'history.json'), 'w') as f:
+        json.dump(history, f, indent=2)
+    try:
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+    except Exception as e:
+        print(f"Warning: matplotlib unavailable, history.json saved but plots skipped: {e}")
+        return
+
+    epochs = history['epoch']
+    if not epochs:
+        return
+
+    def _xy(key):
+        xs = [e for e, v in zip(epochs, history[key]) if v is not None and np.isfinite(v)]
+        ys = [v for v in history[key] if v is not None and np.isfinite(v)]
+        return xs, ys
+
+    fig, axes = plt.subplots(2, 2, figsize=(13, 9))
+
+    ax = axes[0, 0]
+    for key, label in [('train_loss', 'train loss'), ('val_loss', 'val loss'),
+                       ('train_dice_loss', 'train dice loss'), ('val_dice_loss', 'val dice loss'),
+                       ('train_boundary', 'train boundary'), ('val_boundary', 'val boundary')]:
+        xs, ys = _xy(key)
+        if xs:
+            ax.plot(xs, ys, label=label, linewidth=1.2)
+    ax.set_title('Loss components'); ax.set_xlabel('epoch'); ax.set_ylabel('loss'); ax.legend(fontsize=7); ax.grid(alpha=0.3)
+
+    ax = axes[0, 1]
+    for key, label in [('train_mean_dice', 'train mean Dice'), ('val_mean_dice', 'val mean Dice')]:
+        xs, ys = _xy(key)
+        if xs:
+            ax.plot(xs, ys, label=label, linewidth=1.5)
+    ax.set_title('Mean Dice'); ax.set_xlabel('epoch'); ax.set_ylabel('Dice'); ax.legend(fontsize=8); ax.grid(alpha=0.3)
+
+    ax = axes[1, 0]
+    names = ['non-enhancing core', 'edema', 'enhancing tumor']
+    for i, name in enumerate(names):
+        xs = [e for e, row in zip(epochs, history['val_dice_per_class']) if row and np.isfinite(row[i])]
+        ys = [row[i] for row in history['val_dice_per_class'] if row and np.isfinite(row[i])]
+        if xs:
+            ax.plot(xs, ys, label=name, linewidth=1.2)
+    ax.set_title('Validation Dice per class'); ax.set_xlabel('epoch'); ax.set_ylabel('Dice'); ax.legend(fontsize=8); ax.grid(alpha=0.3)
+
+    ax = axes[1, 1]
+    for i, name in enumerate(names):
+        xs = [e for e, row in zip(epochs, history['val_hd95_per_class']) if row and np.isfinite(row[i])]
+        ys = [row[i] for row in history['val_hd95_per_class'] if row and np.isfinite(row[i])]
+        if xs:
+            ax.plot(xs, ys, label=name, linewidth=1.2)
+    ax.set_title('Validation HD95 per class'); ax.set_xlabel('epoch'); ax.set_ylabel('voxels'); ax.legend(fontsize=8); ax.grid(alpha=0.3)
+
+    fig.tight_layout()
+    fig.savefig(os.path.join(checkpoint_dir, 'training_summary.png'), dpi=120)
+    plt.close(fig)
+
+
 def validate(model, val_loader, criterion, num_classes, device, verbose=True):
     """
     Per-class Dice + HD95 + CE/Dice loss breakdown on the val split. Unlike
@@ -221,7 +294,7 @@ def validate(model, val_loader, criterion, num_classes, device, verbose=True):
     training steps/epoch if computed there too.
     """
     model.eval()
-    total_loss, total_ce, total_dice_loss = 0.0, 0.0, 0.0
+    total_loss, total_ce, total_dice_loss, total_boundary = 0.0, 0.0, 0.0, 0.0
     dice_per_class = [[] for _ in range(1, num_classes)]
     hd95_per_class = [[] for _ in range(1, num_classes)]
 
@@ -231,10 +304,11 @@ def validate(model, val_loader, criterion, num_classes, device, verbose=True):
             image = batch['image'].to(device)
             label = batch['label'].to(device)
             output = model(image)
-            loss, ce, dice_loss = criterion.forward_with_components(output, label)
+            loss, ce, dice_loss, boundary = criterion.forward_with_components(output, label)
             total_loss += loss.item()
             total_ce += ce.item()
             total_dice_loss += dice_loss.item()
+            total_boundary += boundary.item()
 
             pred = torch.argmax(torch.softmax(output, dim=1), dim=1).cpu().numpy()
             gt = label.cpu().numpy()
@@ -247,11 +321,12 @@ def validate(model, val_loader, criterion, num_classes, device, verbose=True):
     mean_loss = total_loss / n
     mean_ce = total_ce / n
     mean_dice_loss = total_dice_loss / n
+    mean_boundary = total_boundary / n
     mean_dice_per_class = [float(np.mean(d)) if d else 0.0 for d in dice_per_class]
     # nanmean: a case where this class had no GT voxels contributes NaN
     # (see _hd95_score docstring) and should be excluded, not counted as 0.
     mean_hd95_per_class = [float(np.nanmean(h)) if h else float('nan') for h in hd95_per_class]
-    return mean_loss, mean_ce, mean_dice_loss, mean_dice_per_class, mean_hd95_per_class
+    return mean_loss, mean_ce, mean_dice_loss, mean_boundary, mean_dice_per_class, mean_hd95_per_class
 
 
 def main():
@@ -348,8 +423,12 @@ def main():
 
     start_epoch = 1
     best_val_dice = 0.0
+    history = _empty_history()
     latest_ckpt_path = os.path.join(args.checkpoint_dir, 'latest.pth')
     best_ckpt_path = os.path.join(args.checkpoint_dir, 'best.pth')
+
+    with open(os.path.join(args.checkpoint_dir, 'run_config.json'), 'w') as f:
+        json.dump({k: str(v) for k, v in vars(cfg).items()}, f, indent=2)
 
     if os.path.exists(latest_ckpt_path):
         checkpoint = torch.load(latest_ckpt_path, map_location=device)
@@ -368,6 +447,9 @@ def main():
         scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
         start_epoch = checkpoint['epoch'] + 1
         best_val_dice = checkpoint.get('best_val_dice', 0.0)
+        history = checkpoint.get('history', _empty_history())
+        for key in HISTORY_KEYS:
+            history.setdefault(key, [])
         resume_msg = f"Resumed from {latest_ckpt_path} at epoch {start_epoch} (best_val_dice so far: {best_val_dice:.4f})"
         print(resume_msg)
         logger.info(resume_msg)
@@ -400,7 +482,7 @@ def main():
     for epoch in range(start_epoch, cfg.epochs + 1):
         epoch_start = time.time()
         model.train()
-        epoch_loss, epoch_ce, epoch_dice_loss = 0.0, 0.0, 0.0
+        epoch_loss, epoch_ce, epoch_dice_loss, epoch_boundary = 0.0, 0.0, 0.0, 0.0
         train_dice_per_class = [[] for _ in range(1, cfg.num_classes)]
 
         # Refresh sampler indices for this epoch's rotating window.
@@ -415,15 +497,16 @@ def main():
         epoch_loss_t = torch.tensor(0.0, device=device)
         epoch_ce_t = torch.tensor(0.0, device=device)
         epoch_dice_t = torch.tensor(0.0, device=device)
+        epoch_boundary_t = torch.tensor(0.0, device=device)
         last_batch_dice = [0.0] * (cfg.num_classes - 1)
-        last_loss_v = last_ce_v = last_dice_v = 0.0
+        last_loss_v = last_ce_v = last_dice_v = last_boundary_v = 0.0
         for step, batch in pbar:
             image = batch['image'].to(device, non_blocking=True)
             label = batch['label'].to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
             output = model(image)
-            loss, ce_val_t, dice_val_t = criterion.forward_with_components(output, label)
+            loss, ce_val_t, dice_val_t, boundary_val_t = criterion.forward_with_components(output, label)
 
             loss.backward()
             optimizer.step()
@@ -432,6 +515,7 @@ def main():
             epoch_loss_t += loss.detach()
             epoch_ce_t += ce_val_t.detach()
             epoch_dice_t += dice_val_t.detach()
+            epoch_boundary_t += boundary_val_t.detach()
 
             # Throttle train-Dice and logging to print_interval to remove
             # per-step .cpu().numpy() + .item() sync (C-3/C-4 fix).
@@ -442,6 +526,7 @@ def main():
                 last_loss_v = loss.detach().item()
                 last_ce_v = ce_val_t.detach().item()
                 last_dice_v = dice_val_t.detach().item()
+                last_boundary_v = boundary_val_t.detach().item()
                 with torch.no_grad():
                     pred = torch.argmax(torch.softmax(output, dim=1), dim=1).cpu().numpy()
                     gt = label.cpu().numpy()
@@ -455,10 +540,12 @@ def main():
                     'loss': f'{last_loss_v:.4f}',
                     'ce': f'{last_ce_v:.4f}',
                     'dice_loss': f'{last_dice_v:.4f}',
+                    'bnd': f'{last_boundary_v:.4f}',
                     'dice': f'{float(np.mean(last_batch_dice)):.4f}',
                 })
                 msg = (f"Epoch {epoch}/{cfg.epochs} Step {step}/{len(train_loader)} "
-                       f"loss {last_loss_v:.4f} (ce {last_ce_v:.4f} + dice_loss {last_dice_v:.4f}) "
+                       f"loss {last_loss_v:.4f} (ce {last_ce_v:.4f} + dice_loss {last_dice_v:.4f} "
+                       f"+ boundary {last_boundary_v:.4f}) "
                        f"| train_dice this batch -- {_format_per_class(last_batch_dice)}")
                 logger.info(msg)
 
@@ -467,37 +554,57 @@ def main():
         mean_train_loss = (epoch_loss_t / n_steps).item()
         mean_train_ce = (epoch_ce_t / n_steps).item()
         mean_train_dice_loss = (epoch_dice_t / n_steps).item()
+        mean_train_boundary = (epoch_boundary_t / n_steps).item()
         mean_train_dice_per_class = [float(np.mean(d)) if d else 0.0 for d in train_dice_per_class]
 
-        # Save every epoch, not just periodically -- Colab/Kaggle can
-        # disconnect at any time, and re-doing a whole epoch is far more
-        # expensive than the few seconds this write costs.
+        epoch_time = time.time() - epoch_start
+        eta_hours = epoch_time * (cfg.epochs - epoch) / 3600
+
+        history['epoch'].append(epoch)
+        history['train_loss'].append(mean_train_loss)
+        history['train_ce'].append(mean_train_ce)
+        history['train_dice_loss'].append(mean_train_dice_loss)
+        history['train_boundary'].append(mean_train_boundary)
+        history['train_mean_dice'].append(float(np.mean(mean_train_dice_per_class)))
+        for key in ['val_loss', 'val_ce', 'val_dice_loss', 'val_boundary',
+                    'val_mean_dice', 'val_dice_per_class', 'val_hd95_per_class']:
+            history[key].append(None)
+        history['epoch_time'].append(epoch_time)
+
+        summary = (
+            f"\n===== Epoch {epoch}/{cfg.epochs} summary "
+            f"({epoch_time:.1f}s, ETA {eta_hours:.1f}h for remaining epochs) =====\n"
+            f"  train_loss      : {mean_train_loss:.4f}  (ce {mean_train_ce:.4f} + dice_loss {mean_train_dice_loss:.4f} "
+            f"+ boundary {mean_train_boundary:.4f})\n"
+            f"  train_dice/class: {_format_per_class(mean_train_dice_per_class)}\n"
+            f"  train_mean_dice : {float(np.mean(mean_train_dice_per_class)):.4f}\n"
+        )
+
+        # Save every epoch (with history) so a Kaggle disconnect can resume.
         torch.save({
             'epoch': epoch,
             'model_state_dict': model.state_dict(),
             'optimizer_state_dict': optimizer.state_dict(),
             'scheduler_state_dict': scheduler.state_dict(),
             'best_val_dice': best_val_dice,
+            'history': history,
         }, latest_ckpt_path)
 
-        epoch_time = time.time() - epoch_start
-        eta_hours = epoch_time * (cfg.epochs - epoch) / 3600
-
-        summary = (
-            f"\n===== Epoch {epoch}/{cfg.epochs} summary "
-            f"({epoch_time:.1f}s, ETA {eta_hours:.1f}h for remaining epochs) =====\n"
-            f"  train_loss      : {mean_train_loss:.4f}  (ce {mean_train_ce:.4f} + dice_loss {mean_train_dice_loss:.4f})\n"
-            f"  train_dice/class: {_format_per_class(mean_train_dice_per_class)}\n"
-            f"  train_mean_dice : {float(np.mean(mean_train_dice_per_class)):.4f}\n"
-        )
-
         if epoch % cfg.val_interval == 0:
-            val_loss, val_ce, val_dice_loss, dice_per_class, hd95_per_class = validate(
+            val_loss, val_ce, val_dice_loss, val_boundary, dice_per_class, hd95_per_class = validate(
                 model, val_loader, criterion, cfg.num_classes, device
             )
             mean_dice = float(np.mean(dice_per_class))
+            history['val_loss'][-1] = val_loss
+            history['val_ce'][-1] = val_ce
+            history['val_dice_loss'][-1] = val_dice_loss
+            history['val_boundary'][-1] = val_boundary
+            history['val_mean_dice'][-1] = mean_dice
+            history['val_dice_per_class'][-1] = dice_per_class
+            history['val_hd95_per_class'][-1] = hd95_per_class
             summary += (
-                f"  val_loss        : {val_loss:.4f}  (ce {val_ce:.4f} + dice_loss {val_dice_loss:.4f})\n"
+                f"  val_loss        : {val_loss:.4f}  (ce {val_ce:.4f} + dice_loss {val_dice_loss:.4f} "
+                f"+ boundary {val_boundary:.4f})\n"
                 f"  val_dice/class  : {_format_per_class(dice_per_class)}\n"
                 f"  val_mean_dice   : {mean_dice:.4f}\n"
                 f"  val_hd95/class  : {_format_per_class(hd95_per_class)} (voxels; n/a = class absent from GT this epoch)\n"
@@ -508,6 +615,17 @@ def main():
                 torch.save(model.state_dict(), best_ckpt_path)
                 summary += f"  -> New best mean dice {best_val_dice:.4f} -- saved {best_ckpt_path}\n"
 
+            # Re-save latest with corrected best_val_dice + validation records.
+            torch.save({
+                'epoch': epoch,
+                'model_state_dict': model.state_dict(),
+                'optimizer_state_dict': optimizer.state_dict(),
+                'scheduler_state_dict': scheduler.state_dict(),
+                'best_val_dice': best_val_dice,
+                'history': history,
+            }, latest_ckpt_path)
+
+        _save_run_records(history, args.checkpoint_dir)
         print(summary)
         logger.info(summary)
 

@@ -154,6 +154,67 @@ class PaperDiceCeLoss(nn.Module):
         return loss_ce + loss_dice, loss_ce, loss_dice
 
 
+class PaperDiceCEBoundaryLoss(nn.Module):
+    """Contribution loss: paper's CE + soft Dice, plus a boundary term.
+
+    L = CE + SoftDice + lambda * BoundaryDice
+
+    BoundaryDice = 1 - Dice(Sobel(softmax(pred)), Sobel(one_hot(target)))
+    computed on foreground classes only (1..num_classes-1). Fixed 3D Sobel
+    kernels are constants (no gradients, no new dependencies).
+    """
+
+    def __init__(self, num_classes, boundary_weight=0.1, smooth=1e-5):
+        super(PaperDiceCEBoundaryLoss, self).__init__()
+        self.num_classes = num_classes
+        self.boundary_weight = boundary_weight
+        self.smooth = smooth
+        self.celoss = nn.CrossEntropyLoss()
+        self.diceloss = nDiceLoss(num_classes)
+
+    def _sobel_kernel(self, x):
+        s = torch.tensor([1.0, 2.0, 1.0], device=x.device, dtype=x.dtype)
+        d = torch.tensor([-1.0, 0.0, 1.0], device=x.device, dtype=x.dtype)
+        kx = d[:, None, None] * s[None, :, None] * s[None, None, :]
+        ky = s[:, None, None] * d[None, :, None] * s[None, None, :]
+        kz = s[:, None, None] * s[None, :, None] * d[None, None, :]
+        k = torch.stack([kx, ky, kz], dim=0)[:, None, ...]
+        return k.repeat(self.num_classes, 1, 1, 1, 1)
+
+    def _boundary_dice(self, probs, target):
+        with torch.no_grad():
+            gt = torch.nn.functional.one_hot(
+                target.long(), num_classes=self.num_classes
+            ).permute(0, 4, 1, 2, 3).float()
+        kernel = self._sobel_kernel(probs)
+        pred_grad = torch.nn.functional.conv3d(probs, kernel, padding=1, groups=self.num_classes)
+        gt_grad = torch.nn.functional.conv3d(gt, kernel, padding=1, groups=self.num_classes)
+        gx_p, gy_p, gz_p = pred_grad.chunk(3, dim=1)
+        gx_t, gy_t, gz_t = gt_grad.chunk(3, dim=1)
+        edge_p = torch.sqrt(gx_p ** 2 + gy_p ** 2 + gz_p ** 2 + 1e-12)
+        edge_t = torch.sqrt(gx_t ** 2 + gy_t ** 2 + gz_t ** 2 + 1e-12)
+        losses = []
+        for c in range(1, self.num_classes):
+            p, t = edge_p[:, c], edge_t[:, c]
+            inter = torch.sum(p * t)
+            losses.append(1.0 - (2.0 * inter + self.smooth) / (
+                torch.sum(p ** 2) + torch.sum(t ** 2) + self.smooth
+            ))
+        return sum(losses) / len(losses)
+
+    def forward(self, pred, target):
+        total, ce, dice, boundary = self.forward_with_components(pred, target)
+        return total
+
+    def forward_with_components(self, pred, target):
+        probs = torch.softmax(pred, dim=1)
+        loss_ce = self.celoss(pred, target.long())
+        loss_dice = self.diceloss(probs, target, softmax=False)
+        loss_boundary = self._boundary_dice(probs, target)
+        total = loss_ce + loss_dice + self.boundary_weight * loss_boundary
+        return total, loss_ce, loss_dice, loss_boundary
+
+
 class GT_BceDiceLoss(nn.Module):
     """Deep-supervision variant: applies BceDiceLoss to the final output plus
     4 intermediate decoder outputs, with fixed weights 0.1/0.2/0.3/0.4/0.5.
